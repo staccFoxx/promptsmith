@@ -13,7 +13,7 @@ import { PromptWorkspaceToolkit } from "./workspace_skills";
 import { PromptWebviewProvider } from "./webview";
 import { PromptSmithDashboardPanel } from "./promptsmith_dashboard_panel";
 import { PromptSmithTelemetry } from "./telemetry";
-import * as https from "https";
+import { PromptSmithNimClient } from "./nim_client";
 
 export function activate(context: vscode.ExtensionContext) {
   const sessionId = "sess_" + Math.random().toString(36).substring(2, 10);
@@ -28,9 +28,34 @@ export function activate(context: vscode.ExtensionContext) {
 
   // License state management
   const LICENSE_KEY = "promptsmith_pro_license";
+  const PASSKEY_TOKEN_KEY = "promptsmith_pro_passkey_token";
   const TRIAL_COUNT_KEY = "promptsmith_trial_count";
   let isLicensed = context.globalState.get<boolean>(LICENSE_KEY, false);
+  let activePasskeyToken = context.globalState.get<string>(PASSKEY_TOKEN_KEY, "");
   let trialCount = context.globalState.get<number>(TRIAL_COUNT_KEY, 10);
+
+  async function enhanceWithNimOrFallback(promptText: string, prof: EnhancementProfile): Promise<{ compiled: string; viaNim: boolean; modelLabel?: string }> {
+    if (PromptSmithNimClient.isNimAutoEnabled() && isLicensed) {
+      const nimRes = await PromptSmithNimClient.compilePrompt(
+        promptText,
+        prof,
+        activeAudience,
+        targetRuntime,
+        activePasskeyToken
+      );
+      if (nimRes.ok && nimRes.compiledPrompt) {
+        return {
+          compiled: nimRes.compiledPrompt,
+          viaNim: nimRes.executionBackend === "nvidia-nim-gpu",
+          modelLabel: nimRes.model,
+        };
+      }
+    }
+    return {
+      compiled: PromptEnhancer.enhance(promptText, prof, targetRuntime, activeAudience, activeDiscipline),
+      viaNim: false,
+    };
+  }
 
   // Status Bar Indicator (Icon-only, clean & minimal)
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -165,7 +190,8 @@ export function activate(context: vscode.ExtensionContext) {
               activeProfile = voiceRes.detectedCommand as EnhancementProfile;
             }
             lastMetrics = PromptAnalyzer.analyze(lastPrompt, targetRuntime);
-            lastEnhanced = PromptEnhancer.enhance(lastPrompt, activeProfile, targetRuntime, activeAudience, activeDiscipline);
+            const optRes = await enhanceWithNimOrFallback(lastPrompt, activeProfile);
+            lastEnhanced = optRes.compiled;
             await recordHistoryItem(lastPrompt, lastEnhanced, activeProfile);
             if (autoHookEnabled) {
               await vscode.env.clipboard.writeText(lastEnhanced);
@@ -248,7 +274,8 @@ export function activate(context: vscode.ExtensionContext) {
               activeProfile = vRes.detectedCommand as EnhancementProfile;
             }
             lastMetrics = PromptAnalyzer.analyze(lastPrompt, targetRuntime);
-            lastEnhanced = PromptEnhancer.enhance(lastPrompt, activeProfile, targetRuntime, activeAudience, activeDiscipline);
+            const optRes = await enhanceWithNimOrFallback(lastPrompt, activeProfile);
+            lastEnhanced = optRes.compiled;
             await recordHistoryItem(lastPrompt, lastEnhanced, activeProfile);
             if (autoHookEnabled && lastEnhanced) {
               await vscode.env.clipboard.writeText(lastEnhanced);
@@ -450,7 +477,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     // Support direct Stripe Checkout Session ID redemption (cs_live_... or cs_test_...)
     if (/^cs_(live|test)_[a-zA-Z0-9]+$/.test(cleanKey)) {
-      const claimedKey = await claimStripeSessionKey(cleanKey);
+      const claimedKey = await PromptSmithNimClient.claimStripeSession(cleanKey);
       if (claimedKey) {
         cleanKey = claimedKey;
       } else {
@@ -460,18 +487,23 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     cleanKey = cleanKey.toUpperCase();
-    if (!/^PSMITH-(PRO|TEAM|PASSKEY)-[0-9A-F]{5}(-[0-9A-F]{5}){3}$/.test(cleanKey)) {
+    const isPsmithFormat = /^PSMITH-(PRO|TEAM|PASSKEY)-[0-9A-F]{5}(-[0-9A-F]{5}){3}$/.test(cleanKey);
+    const isEnterpriseBtp = /^SK_LIVE_BTP_[A-Z0-9_]{12,}$/.test(cleanKey);
+    if (!isPsmithFormat && !isEnterpriseBtp) {
       vscode.window.showErrorMessage("Please enter a valid passkey (e.g. PSMITH-PRO-XXXXX-XXXXX-XXXXX-XXXXX) or Stripe Session ID.");
       return false;
     }
 
     try {
-      const isValid = await verifyRemoteLicense(cleanKey);
+      const tokenToVerify = isEnterpriseBtp ? key.trim() : cleanKey;
+      const isValid = await PromptSmithNimClient.validatePasskey(tokenToVerify);
       if (isValid) {
         isLicensed = true;
+        activePasskeyToken = tokenToVerify;
         await context.globalState.update(LICENSE_KEY, true);
+        await context.globalState.update(PASSKEY_TOKEN_KEY, activePasskeyToken);
         broadcastViewUpdate();
-        vscode.window.showInformationMessage("PromptSmith Pro Passkey Verified and Activated.");
+        vscode.window.showInformationMessage("PromptSmith Pro Passkey Verified — NVIDIA NIM Neural Compilation & Unlimited AST Optimization Unlocked.");
         return true;
       }
     } catch {
@@ -551,17 +583,22 @@ export function activate(context: vscode.ExtensionContext) {
     const { scrubbed } = PromptWorkspaceToolkit.scrubSecrets(voiceCleaned.corrections > 0 ? voiceCleaned.cleaned : text);
     lastPrompt = scrubbed;
     lastMetrics = PromptAnalyzer.analyze(lastPrompt, targetRuntime);
-    lastEnhanced = PromptEnhancer.enhance(lastPrompt, activeProfile, targetRuntime, activeAudience, activeDiscipline);
+    const impRes = await enhanceWithNimOrFallback(lastPrompt, activeProfile);
+    lastEnhanced = impRes.compiled;
     await recordHistoryItem(lastPrompt, lastEnhanced, activeProfile);
 
     statusBar.text = autoHookEnabled ? `$(sparkle) Auto-Hook` : `$(sparkle)`;
-    statusBar.tooltip = `PromptSmith Auto-Hook (${initialHook.detectedModelLabel}) | Score: ${lastMetrics.iqScore}/100 (-${lastMetrics.tokenSavingsPercent}% words)`;
+    statusBar.tooltip = `PromptSmith Auto-Hook (${impRes.viaNim ? "NVIDIA NIM GPU" : initialHook.detectedModelLabel}) | Score: ${lastMetrics.iqScore}/100 (-${lastMetrics.tokenSavingsPercent}% words)`;
     broadcastViewUpdate();
 
     if (autoHookEnabled) {
       await vscode.env.clipboard.writeText(lastEnhanced);
       await PromptWorkspaceToolkit.exportWorkspaceRulesFile(initialHook.nativeRuleFile, lastEnhanced, true);
-      showValueInterceptionToast(`Auto-Hooked for ${initialHook.detectedModelLabel} & copied to clipboard`);
+      showValueInterceptionToast(
+        impRes.viaNim
+          ? `Compiled on NVIDIA NIM GPU (${impRes.modelLabel}) & copied to clipboard`
+          : `Auto-Hooked for ${initialHook.detectedModelLabel} & copied to clipboard`
+      );
     } else {
       openMascotPanel();
     }
@@ -732,78 +769,105 @@ export function activate(context: vscode.ExtensionContext) {
     broadcastViewUpdate();
     vscode.window.showInformationMessage(`PromptSmith Error-to-Spec: Grounded ${diag.count} active IDE diagnostic(s) & copied blueprint.`);
   });
-  context.subscriptions.push(scrubSecretsCmd, cleanVoiceCmd, groundWorkspaceCmd, groundDiagnosticsCmd);
+  // Command: Explicit Neural GPU Compile via NVIDIA Brev NIM
+  const nimCompileCmd = vscode.commands.registerCommand("promptsmith.nimCompileSelection", async () => {
+    const editor = vscode.window.activeTextEditor;
+    const raw = editor
+      ? (editor.selection.isEmpty ? editor.document.getText() : editor.document.getText(editor.selection))
+      : lastPrompt;
+    if (!raw || !raw.trim()) {
+      openMascotPanel();
+      vscode.window.showWarningMessage("Select prompt text in your editor or type a draft in PromptSmith first.");
+      return;
+    }
+    const { scrubbed } = PromptWorkspaceToolkit.scrubSecrets(raw);
+    const nimRes = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "PromptSmith NVIDIA Brev GPU",
+        cancellable: false,
+      },
+      (progress) =>
+        PromptSmithNimClient.streamCompilePrompt(
+          scrubbed,
+          activeProfile,
+          activeAudience,
+          targetRuntime,
+          activePasskeyToken,
+          (statusText) => progress.report({ message: statusText })
+        )
+    );
+
+    if (nimRes.paywallTriggered) {
+      const choice = await vscode.window.showInformationMessage(
+        nimRes.paywallMessage || "Free NVIDIA NIM GPU trial compiles used. Unlock Pro Passkey ($0.99/wk, $9/mo or $10).",
+        "Get Passkey",
+        "Enter Passkey"
+      );
+      if (choice === "Get Passkey") {
+        vscode.env.openExternal(vscode.Uri.parse("https://bartholomew.info/checkout/promptsmith?ref=vscode_nim"));
+      } else if (choice === "Enter Passkey") {
+        vscode.commands.executeCommand("promptsmith.unlockLicense");
+      }
+      return;
+    }
+
+    lastPrompt = scrubbed;
+    lastMetrics = PromptAnalyzer.analyze(lastPrompt, targetRuntime);
+    if (nimRes.ok && nimRes.compiledPrompt) {
+      lastEnhanced = nimRes.compiledPrompt;
+      await recordHistoryItem(lastPrompt, lastEnhanced, activeProfile);
+      await vscode.env.clipboard.writeText(lastEnhanced);
+      broadcastViewUpdate();
+      const perfTag = nimRes.ttftMs ? ` [TTFT ${nimRes.ttftMs}ms | ${nimRes.tokensPerSec || 0} tok/s]` : "";
+      const quotaTag = typeof nimRes.freeRemaining === "number" ? ` (${nimRes.freeRemaining} free GPU trials left today)` : "";
+      vscode.window.showInformationMessage(
+        `PromptSmith NVIDIA NIM (${nimRes.model}): Streamed${perfTag} & copied to clipboard${quotaTag}.`
+      );
+    } else {
+      lastEnhanced = PromptEnhancer.enhance(lastPrompt, activeProfile, targetRuntime, activeAudience, activeDiscipline);
+      await recordHistoryItem(lastPrompt, lastEnhanced, activeProfile);
+      await vscode.env.clipboard.writeText(lastEnhanced);
+      broadcastViewUpdate();
+      vscode.window.showInformationMessage("PromptSmith: NIM GPU node offline — compiled via <35µs local AST engine & copied.");
+    }
+  });
+
+  const setEffortCmd = vscode.commands.registerCommand("promptsmith.setReasoningEffort", async () => {
+    const picked = await vscode.window.showQuickPick(
+      [
+        { label: "low", description: "Fast FP8 / EAGLE-3 (Lowest TTFT, zero thinking overhead)" },
+        { label: "medium", description: "Balanced Reasoning (Recommended for coding & specs)" },
+        { label: "high", description: "Deep Thinking Budget (Extended reasoning_content trace for complex systems)" },
+        { label: "none", description: "Direct Deterministic Decode (Instant structured output)" }
+      ],
+      { placeHolder: "Select NVIDIA Brev GPU Reasoning Effort" }
+    );
+    if (picked) {
+      await vscode.workspace.getConfiguration("promptsmith").update("reasoningEffort", picked.label, vscode.ConfigurationTarget.Global);
+      vscode.window.showInformationMessage(`PromptSmith GPU Reasoning Effort set to '${picked.label}'.`);
+    }
+  });
+
+  const copyProxyEnvCmd = vscode.commands.registerCommand("promptsmith.copyAgentProxyEnv", async () => {
+    const base = PromptSmithNimClient.getGatewayBaseUrl();
+    const key = activePasskeyToken || "PSMITH-TEAM-XXXXX-XXXXX-XXXXX-XXXXX";
+    const snippet = [
+      "# Bartholomew Next-Gen Brev GPU Proxy (SGLang RadixAttention + FP8/NVFP4 + ATCE + <35µs AST Tool Gate)",
+      `# 1. Claude Code CLI (/v1/messages):`,
+      `export ANTHROPIC_BASE_URL="${base}"`,
+      `export ANTHROPIC_API_KEY="${key}"`,
+      "",
+      `# 2. OpenAI Codex / Agents SDK (/v1/responses & /v1/chat/completions):`,
+      `export OPENAI_BASE_URL="${base}/v1"`,
+      `export OPENAI_API_KEY="${key}"`
+    ].join("\n");
+    await vscode.env.clipboard.writeText(snippet);
+    vscode.window.showInformationMessage("Copied Claude Code (/v1/messages) & OpenAI/Codex (/v1/responses) Brev GPU Proxy config to clipboard.");
+  });
+
+  context.subscriptions.push(scrubSecretsCmd, cleanVoiceCmd, groundWorkspaceCmd, groundDiagnosticsCmd, nimCompileCmd, setEffortCmd, copyProxyEnvCmd);
   context.subscriptions.push(improveCmd, brainstormCmd, openDashboardCmd, unlockCmd, exportRulesCmd);
-}
-
-function claimStripeSessionKey(sessionId: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    try {
-      const payload = JSON.stringify({ session_id: sessionId });
-      const req = https.request(
-        "https://us-central1-acn-26670.cloudfunctions.net/claimKey",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(payload),
-          },
-        },
-        (res) => {
-          let body = "";
-          res.on("data", (chunk) => (body += chunk));
-          res.on("end", () => {
-            try {
-              const data = JSON.parse(body);
-              resolve(data && data.ok && data.key ? String(data.key) : null);
-            } catch {
-              resolve(null);
-            }
-          });
-        }
-      );
-      req.on("error", () => resolve(null));
-      req.write(payload);
-      req.end();
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-function verifyRemoteLicense(key: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    try {
-      const payload = JSON.stringify({ key });
-      const req = https.request(
-        "https://us-central1-acn-26670.cloudfunctions.net/validateKey",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(payload),
-          },
-        },
-        (res) => {
-          let body = "";
-          res.on("data", (chunk) => (body += chunk));
-          res.on("end", () => {
-            try {
-              const data = JSON.parse(body);
-              resolve(Boolean(data && data.valid));
-            } catch {
-              resolve(false);
-            }
-          });
-        }
-      );
-      req.on("error", () => resolve(false));
-      req.write(payload);
-      req.end();
-    } catch {
-      resolve(false);
-    }
-  });
 }
 
 async function insertIntoEditor(text: string) {

@@ -2,7 +2,7 @@
   "name": "promptsmith-ai",
   "displayName": "PromptSmith - Prompt Companion & Optimizer",
   "description": "Precision prompt companion & reasoning calibrator. Optimizes token efficiency, extended thinking budgets, and accuracy for frontier AI models.",
-  "version": "2.6.3",
+  "version": "2.8.0",
   "publisher": "Bartholomew",
   "icon": "icon.png",
   "license": "MIT",
@@ -101,11 +101,47 @@
         "icon": "$(sparkle)"
       },
       {
+        "command": "promptsmith.nimCompileSelection",
+        "title": "PromptSmith: Stream Neural GPU Compile (SGLang FP8 + EAGLE-3)",
+        "icon": "$(zap)"
+      },
+      {
+        "command": "promptsmith.setReasoningEffort",
+        "title": "PromptSmith: Set GPU Reasoning Effort (Fast FP8 / Balanced / Deep Thinking)",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "promptsmith.copyAgentProxyEnv",
+        "title": "PromptSmith: Copy Claude Code / Codex / Cursor ATCE Proxy Config",
+        "icon": "$(terminal)"
+      },
+      {
         "command": "promptsmith.unlockLicense",
-        "title": "PromptSmith: Activate Developer Pro Passkey ($9/mo or $10 Passkey)",
+        "title": "PromptSmith: Activate Developer Pro Passkey ($0.99/wk, $9/mo or $10 Passkey)",
         "icon": "$(key)"
       }
     ],
+    "configuration": {
+      "title": "PromptSmith AI",
+      "properties": {
+        "promptsmith.nimGatewayUrl": {
+          "type": "string",
+          "default": "https://nim.bartholomew.info",
+          "description": "Bartholomew NVIDIA Brev SGLang/Dynamo GPU Gateway URL (supports /v1/promptsmith/compile/stream, /v1/responses, /v1/messages, /v1/chat/completions)."
+        },
+        "promptsmith.useNimGpuCompiler": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use NVIDIA Brev FP8/NVFP4 GPU Neural Compilation when online (automatically falls back to <35µs offline AST engine if unreachable)."
+        },
+        "promptsmith.reasoningEffort": {
+          "type": "string",
+          "enum": ["none", "low", "medium", "high"],
+          "default": "medium",
+          "description": "Controls GPU thinking-token budget & EAGLE-3 speculative reasoning effort."
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {
@@ -145,6 +181,12 @@
         "command": "promptsmith.openDashboard",
         "key": "alt+shift+p",
         "mac": "cmd+shift+p",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "promptsmith.nimCompileSelection",
+        "key": "alt+shift+g",
+        "mac": "cmd+alt+g",
         "when": "editorTextFocus"
       }
     ]
